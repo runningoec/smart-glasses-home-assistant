@@ -1,0 +1,13 @@
+{
+    "config": {
+        "step": {
+            "user": {
+                "title": "Smart Glasses hinzufügen",
+                "description": "Fügt unter /smart-glasses eine Ansicht zur Auswahl der Entitäten und unter /smart-glasses-app eine Web-App für die Brille hinzu. Klicke zum Installieren auf „Absenden“."
+            }
+        },
+        "abort": {
+            "single_instance_allowed": "Es wird nur eine Smart-Glasses-Integration unterstützt."
+        }
+    }
+}
