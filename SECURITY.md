@@ -22,7 +22,7 @@ integration deliberately replaced that design in v0.6 with a scoped proxy.
 | `GET /api/smart_glasses/glance/cards` | glasses Bearer token | no |
 | `GET /api/smart_glasses/glance/states` | glasses Bearer token | no (read card entities only) |
 | `POST /api/smart_glasses/glance/call_service` | glasses Bearer token | **yes, card-scoped only** |
-| `WS /api/smart_glasses/glance/ws` | glasses token in first frame | no (filtered events only) |
+| `WS /api/smart_glasses/glance/ws` | glasses token in first frame + same-origin check + per-IP limit on failed logins | no (filtered events only) |
 | All `/api/smart_glasses/pairings`, `/pair/approve`, `/cards`, `/audit`, … | HA auth + admin user | n/a (panel) |
 
 The only service-executing unauthenticated-to-HA view is
@@ -45,7 +45,8 @@ checks, and `_service_call_allowed` (card scope + hard blocklist).
 7. Lookup hashes the presented token, resolves via an in-memory index,
    and confirms with `hmac.compare_digest` against the stored hash.
 8. Panel **Revoke** deletes the pairing record (and hash). Next glasses
-   call returns 401; Shift+Escape on the glasses clears localStorage.
+   call returns 401, and a live websocket ends before it sends another
+   update; Shift+Escape on the glasses clears localStorage.
 
 Tokens are never written to the audit log or application logs.
 
@@ -78,6 +79,14 @@ It cannot:
 - Hard cap of 50 pending pairings; inactive pending sessions pruned
   after 30s without a token poll (5-minute hard TTL backstop)
 - Token pickup is single-use (subsequent polls → 410 Gone)
+
+## Websocket protections
+
+- Cross-site handshakes are rejected with 403 before the websocket opens
+- After 10 failed logins per minute an IP gets 429 before the websocket opens;
+  a connection that sends nothing for 10 seconds counts as a failed login
+- The token in the first frame goes through `_require_glasses_pairing`, like
+  every other glasses endpoint
 
 ## Reporting issues
 

@@ -257,6 +257,10 @@ class SmartGlassesStore:
             return None
         return p
 
+    def has_token_hash(self, token_hash: str | None) -> bool:
+        """Return whether a token that was accepted before is still paired."""
+        return token_hash is not None and token_hash in self._token_index
+
     async def async_delete_pairing(self, session_id: str) -> dict[str, Any] | None:
         p = self._data["pairings"].pop(session_id, None)
         if p is not None:

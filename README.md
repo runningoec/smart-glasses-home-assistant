@@ -335,6 +335,10 @@ read-only in the panel UI — set them in the YAML editor.
 
 ## Status
 
+- **v0.12.0**: the live-update websocket goes through the same
+  `_require_glasses_pairing` gate as every other glasses endpoint, turns away
+  cross-site pages and IPs with too many failed logins before it opens, and
+  ends when the pairing is revoked. German translation.
 - **v0.11.0**: HACS review feedback — documented webhook-style token model
   in `SECURITY.md`, centralized glasses auth via `_require_glasses_pairing`,
   stricter Bearer parsing, per-token `call_service` rate limit, and refusal

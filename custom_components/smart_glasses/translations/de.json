@@ -3,7 +3,7 @@
         "step": {
             "user": {
                 "title": "Smart Glasses hinzufügen",
-                "description": "Fügt unter /smart-glasses eine Ansicht zur Auswahl der Entitäten und unter /smart-glasses-app eine Web-App für die Brille hinzu. Klicke zum Installieren auf „Absenden“."
+                "description": "Fügt unter /smart-glasses eine Ansicht zur Auswahl der Entitäten und unter /smart-glasses-app eine Web-App für die Brille hinzu. Klicke zum Installieren auf „OK“."
             }
         },
         "abort": {
