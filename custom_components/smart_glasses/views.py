@@ -15,8 +15,7 @@ Three audiences, three auth modes:
    Meta Ray-Ban Web Apps cannot complete Home Assistant's login / LLAT flow,
    so these views intentionally bypass HA auth middleware and authenticate
    with an opaque pairing token instead. Every handler below MUST call
-   ``_require_glasses_pairing`` (or the websocket equivalent) before doing
-   any work — there is no service-executing path that skips that check.
+   ``_require_glasses_pairing`` before doing any work — there is no service-executing path that skips that check.
    The glasses never call HA's native ``/api/*``; token scope is exactly
    "the entities and actions currently on a card":
    - ``GET  /api/smart_glasses/glance/cards``
@@ -67,6 +66,7 @@ from .const import (
     PAIRING_TTL_SECONDS,
     PANEL_JS_PATH,
     PANEL_JS_ROUTE,
+    WS_AUTH_FAILURES_PER_IP_PER_MIN,
 )
 from .store import SmartGlassesStore, _redact
 
@@ -201,6 +201,11 @@ def _call_service_rate_limit(hass: HomeAssistant) -> dict[str, list[float]]:
     return hass.data[DOMAIN].setdefault("call_service_rate_limit", {})
 
 
+def _ws_auth_failures(hass: HomeAssistant) -> dict[str, list[float]]:
+    """Per-hass in-memory buckets of failed glance websocket logins."""
+    return hass.data[DOMAIN].setdefault("ws_auth_failures", {})
+
+
 def _last_poll_times(hass: HomeAssistant) -> dict[str, float]:
     """Per-hass in-memory token poll timestamps keyed by session id."""
     return hass.data[DOMAIN].setdefault("last_poll", {})
@@ -253,7 +258,7 @@ def _sliding_window_allow(
     recent.append(now)
     buckets[key] = recent
     if len(buckets) > 256:
-        for stale in [k for k, v in buckets.items() if not v]:
+        for stale in [k for k, v in buckets.items() if now - v[-1] >= _RATE_LIMIT_WINDOW_SEC]:
             buckets.pop(stale, None)
     return True
 
@@ -268,6 +273,19 @@ def _call_service_rate_limit_check(hass: HomeAssistant, token_hash: str) -> bool
     return _sliding_window_allow(
         _call_service_rate_limit(hass), token_hash, CALL_SERVICE_PER_TOKEN_PER_MIN
     )
+
+
+def _ws_auth_blocked(hass: HomeAssistant, ip: str) -> bool:
+    """Return True if this IP failed to log in to the websocket too often."""
+    now = time.time()
+    failures = _ws_auth_failures(hass).get(ip, [])
+    recent = [t for t in failures if now - t < _RATE_LIMIT_WINDOW_SEC]
+    return len(recent) >= WS_AUTH_FAILURES_PER_IP_PER_MIN
+
+
+def _ws_auth_failed(hass: HomeAssistant, ip: str) -> None:
+    """Count a websocket connection that did not log in."""
+    _sliding_window_allow(_ws_auth_failures(hass), ip, WS_AUTH_FAILURES_PER_IP_PER_MIN)
 
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -776,17 +794,12 @@ def _extract_glasses_token(auth_header: str) -> str | None:
     return token
 
 
-def _glasses_pairing(request: web.Request, hass: HomeAssistant) -> dict[str, Any] | None:
-    """Authenticate a glasses request. Returns the pairing dict on success,
-    None on failure. Caller is responsible for sending 401 if None."""
-    token = _extract_glasses_token(request.headers.get("Authorization", ""))
-    if not token:
-        return None
-    return _store(hass).find_pairing_by_token(token)
-
-
 def _require_glasses_pairing(
-    view: HomeAssistantView, request: web.Request, hass: HomeAssistant
+    view: HomeAssistantView,
+    request: web.Request,
+    hass: HomeAssistant,
+    *,
+    first_frame: Any = None,
 ) -> tuple[dict[str, Any] | None, web.Response | None]:
     """Shared gate for every glasses proxy view.
 
@@ -794,15 +807,24 @@ def _require_glasses_pairing(
     failure. Callers must return the error response immediately — this is
     the single place service-executing paths authenticate, so skipping it
     is an obvious review red flag.
+
+    The browser WebSocket API can't set headers, so the websocket passes its
+    parsed ``first_frame`` and the token is taken from there instead.
     """
-    pairing = _glasses_pairing(request, hass)
+    if first_frame is None:
+        token = _extract_glasses_token(request.headers.get("Authorization", ""))
+    elif isinstance(first_frame, dict):
+        token = first_frame.get("access_token") or first_frame.get("token")
+    else:
+        token = None
+    pairing = _lookup_glasses_token(hass, token)
     if pairing is None:
         return None, view.json_message("invalid token", status_code=401)
     return pairing, None
 
 
 def _lookup_glasses_token(hass: HomeAssistant, token: Any) -> dict[str, Any] | None:
-    """Authenticate a token from a websocket first-frame payload."""
+    """Resolve a presented token of any shape to its pairing, or None."""
     if not isinstance(token, str) or len(token) < GLASSES_TOKEN_MIN_LENGTH:
         return None
     if any(c in token for c in " \t\r\n"):
@@ -1086,15 +1108,26 @@ class GlanceWebSocketView(HomeAssistantView):
         ←  {"type": "state_changed", "entity_id": ..., "new_state": null}   # removed
         ←  {"type": "ping"}                                                  # keepalive
 
-    Only state_changed events for entity_ids on cards are forwarded.
+    Only state_changed events for entity_ids on cards are forwarded, and only
+    while the pairing exists: revoking it ends the stream.
+
+    Cross-site pages and IPs with too many failed logins are turned away before
+    the websocket opens.
     """
 
     url = f"{API_PREFIX}/glance/ws"
     name = f"{DOMAIN}:glance_ws"
     requires_auth = False
 
-    async def get(self, request: web.Request) -> web.WebSocketResponse:
+    async def get(self, request: web.Request) -> web.StreamResponse:
         hass: HomeAssistant = request.app["hass"]
+        ip = request.remote or "unknown"
+        if not _csrf_guard(request):
+            return self.json_message("cross-site request rejected", status_code=403)
+        if _ws_auth_blocked(hass, ip):
+            return self.json_message(
+                "too many failed logins; try again in a minute", status_code=429
+            )
         ws = web.WebSocketResponse(heartbeat=30)
         await ws.prepare(request)
 
@@ -1102,27 +1135,43 @@ class GlanceWebSocketView(HomeAssistantView):
         try:
             first = await ws.receive(timeout=10)
         except Exception:  # noqa: BLE001
+            _ws_auth_failed(hass, ip)
             await ws.close()
             return ws
         if first.type != web.WSMsgType.TEXT:
+            _ws_auth_failed(hass, ip)
             await ws.close()
             return ws
         try:
             msg = json.loads(first.data)
-        except (json.JSONDecodeError, ValueError):
-            await ws.send_json({"type": "auth_invalid"})
-            await ws.close()
-            return ws
-        token = msg.get("access_token") or msg.get("token")
-        pairing = _lookup_glasses_token(hass, token)
-        if not pairing:
+        except ValueError:
+            msg = None
+        # An unreadable frame must fail the gate, not fall back to the header.
+        pairing, _err = _require_glasses_pairing(
+            self, request, hass, first_frame={} if msg is None else msg
+        )
+        if pairing is None:
+            _ws_auth_failed(hass, ip)
             await ws.send_json({"type": "auth_invalid"})
             await ws.close()
             return ws
         await ws.send_json({"type": "auth_ok"})
+        token_hash = pairing.get("token_hash")
+        revoked = False
+
+        async def end_stream() -> None:
+            await ws.send_json({"type": "auth_invalid"})
+            await ws.close()
 
         @callback
         def state_listener(event):
+            nonlocal revoked
+            if revoked:
+                return
+            if not _store(hass).has_token_hash(token_hash):
+                revoked = True
+                hass.async_create_task(end_stream())
+                return
             payloads = _glance_state_payloads_for_change(
                 hass,
                 _store(hass).cards,

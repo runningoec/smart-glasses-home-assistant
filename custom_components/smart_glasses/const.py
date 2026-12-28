@@ -56,6 +56,10 @@ PAIR_START_PER_IP_PER_MIN = 6
 # succeeds. Burst of 30/min is well above legitimate tap rates on a HUD.
 CALL_SERVICE_PER_TOKEN_PER_MIN = 30
 
+# Per-IP limit on failed logins to the glance websocket. The app stops on the
+# first rejected token, so real glasses never come close.
+WS_AUTH_FAILURES_PER_IP_PER_MIN = 10
+
 # secrets.token_urlsafe(32) always produces 43 ASCII characters. Reject
 # anything shorter before we even hash, so truncated/log-scraped values
 # never become a valid Bearer credential.
